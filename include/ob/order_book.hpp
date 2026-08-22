@@ -2,11 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
 
+#include "ob/order_pool.hpp"
 #include "ob/types.hpp"
 
 namespace ob {
@@ -56,20 +56,6 @@ public:
     [[nodiscard]] bool check_invariants() const noexcept;
 
 private:
-    static constexpr std::uint32_t kNoSlot = std::numeric_limits<std::uint32_t>::max();
-
-    // One entry per pool slot. `next`/`prev` are slot indices, not pointers:
-    // 4 bytes instead of 8, and they stay valid across any reallocation.
-    struct Order {
-        Price         price{};
-        Quantity      quantity{};
-        std::uint32_t next{kNoSlot};
-        std::uint32_t prev{kNoSlot};
-        std::uint32_t generation{0};
-        Side          side{Side::Buy};
-        bool          in_use{false};
-    };
-
     // One entry per tick in [min_price, max_price], per side. Empty levels cost
     // memory but nothing else; that is the trade-off the flat ladder makes.
     struct PriceLevel {
@@ -87,9 +73,8 @@ private:
     std::int64_t best_bid_idx_{-1};
     std::int64_t best_ask_idx_{-1};
 
-    std::vector<Order> pool_;
-    std::uint32_t      free_head_{kNoSlot};  // intrusive free list via Order::next
-    std::uint32_t      orders_in_book_{0};
+    OrderPool     pool_;
+    std::uint32_t orders_in_book_{0};
 
     std::vector<Trade> trades_;
     std::uint64_t      sequence_{0};

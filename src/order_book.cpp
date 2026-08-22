@@ -14,8 +14,19 @@ namespace ob {
 // Step 3 fills in the price ladder (resting, best-price tracking).
 // Step 4 fills in the matching loop.
 // ===========================================================================
+// ===========================================================================
+// STEP 2: the order pool is live.
+//
+// The constructor reserves every byte the book will ever use; nothing after it
+// allocates. Slot lifetime and stale-id detection now live in OrderPool
+// (include/ob/order_pool.hpp), so this file owns only book-level concerns.
+//
+// add_limit validates and stops; cancel resolves and stops. Step 3 fills in the
+// price ladder (resting, best-price tracking, invariants I2-I6); step 4 fills
+// in the matching loop and invariant I1.
+// ===========================================================================
 
-OrderBook::OrderBook(const Config& cfg) : cfg_(cfg) {
+OrderBook::OrderBook(const Config& cfg) : cfg_(cfg), pool_(cfg.max_orders) {
     const std::size_t num_levels =
         cfg.max_price.ticks >= cfg.min_price.ticks
             ? static_cast<std::size_t>(cfg.max_price.ticks - cfg.min_price.ticks) + 1u
@@ -24,21 +35,31 @@ OrderBook::OrderBook(const Config& cfg) : cfg_(cfg) {
     bid_levels_.assign(num_levels, PriceLevel{});
     ask_levels_.assign(num_levels, PriceLevel{});
 
-    pool_.assign(cfg.max_orders, Order{});
-    for (std::uint32_t i = 0; i < cfg.max_orders; ++i) {
-        pool_[i].next = (i + 1u < cfg.max_orders) ? (i + 1u) : kNoSlot;
-    }
-    free_head_ = cfg.max_orders > 0 ? 0u : kNoSlot;
-
     trades_.reserve(cfg.trade_capacity);
 }
 
-Status OrderBook::add_limit(Side, Price, Quantity, OrderId& out_id) {
+Status OrderBook::add_limit(Side side, Price price, Quantity qty, OrderId& out_id) {
     out_id = OrderId{};
+    static_cast<void>(side);  // used from step 3, when the order actually rests
+
+    // SPEC 4.1: these run in this order, before anything is mutated, so that a
+    // rejection leaves the book byte-identical.
+    if (qty.units == 0)         return Status::ZeroQuantity;
+    if (price < cfg_.min_price) return Status::PriceOutOfRange;
+    if (price > cfg_.max_price) return Status::PriceOutOfRange;
+    if (!pool_.has_free_slot()) return Status::PoolExhausted;
+
+    // Resting and matching land in steps 3 and 4. Deliberately nothing is
+    // allocated yet — an alloc() here would leak a slot on every call.
     return Status::NotImplemented;
 }
 
-Status OrderBook::cancel(OrderId) {
+Status OrderBook::cancel(OrderId id) {
+    const Order* order = pool_.resolve(id);
+    if (order == nullptr) return Status::UnknownOrder;
+
+    // Unlinking from the level FIFO and releasing the slot need the ladder,
+    // which is step 3. A live id is recognised; it just cannot be removed yet.
     return Status::NotImplemented;
 }
 
@@ -69,9 +90,20 @@ void OrderBook::clear_trades() noexcept {
 }
 
 bool OrderBook::check_invariants() const noexcept {
-    // Real structural checks (I1-I6) land in step 3, once there is state to
-    // check. This one holds from day one: the sequence counter is monotonic and
-    // never rewinds, so it can never lag the number of buffered trades.
+    // The pool proves its own half. Composition, not duplication: the book does
+    // not re-derive facts a component already guarantees about itself.
+    if (!pool_.check_invariants()) return false;
+
+    // I5 — pool accounting, at the book's level. Between operations every slot
+    // is either resting in the book or free. (Mid-match this is legitimately
+    // false, which is why it is checked here and not inside the matching loop.)
+    if (orders_in_book_ + pool_.free_count() != pool_.capacity()) return false;
+
+    // I2, I3, I4, I6 land in step 3, once there is a ladder to check.
+    // I1 lands in step 4 — with no matching, a crossed book is reachable and legal.
+
+    // Holds from day one: the sequence counter is monotonic and never rewinds,
+    // so it cannot lag the number of buffered trades.
     return sequence_ >= trades_.size();
 }
 
