@@ -64,6 +64,30 @@ private:
         std::uint64_t total_qty{0};    // cached sum; invariant I4
     };
 
+    // --- price ladder (step 3) ----------------------------------------------
+
+    // The ONLY place price <-> index arithmetic is allowed to happen. One
+    // place means one possible off-by-one.
+    [[nodiscard]] std::optional<std::size_t> level_index(Price price) const noexcept;
+    [[nodiscard]] Price price_at(std::size_t index) const noexcept;
+
+    [[nodiscard]] std::vector<PriceLevel>&       levels(Side side) noexcept;
+    [[nodiscard]] const std::vector<PriceLevel>& levels(Side side) const noexcept;
+
+    [[nodiscard]] std::int64_t&       best_index(Side side) noexcept;
+    [[nodiscard]] const std::int64_t& best_index(Side side) const noexcept;
+
+    // Append a live slot to the back of its level's FIFO and refresh the best
+    // index. The order's price, quantity and side must already be written.
+    void enqueue(std::uint32_t slot) noexcept;
+
+    // Remove a live slot from its level's FIFO, fix the level's cached
+    // quantity, and rescan the best index if that emptied the best level.
+    void unlink(std::uint32_t slot) noexcept;
+
+    // Walk outward from the current best index to the next occupied level.
+    void rescan_best(Side side) noexcept;
+
     Config cfg_{};
 
     std::vector<PriceLevel> bid_levels_;

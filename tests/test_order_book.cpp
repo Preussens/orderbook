@@ -8,6 +8,8 @@
 using namespace ob;
 // Defined in tests/test_pool.cpp (step 2).
 void run_pool_tests();
+// Defined in tests/test_ladder.cpp (step 3).
+void run_ladder_tests();
 
 namespace {
 
@@ -269,6 +271,7 @@ void test_pool_exhaustion() {
 
 int main() {
     run_pool_tests();
+    run_ladder_tests();
     test_rejects_zero_quantity();
     test_rejects_price_out_of_range();
     test_resting_order_sets_top_of_book();
