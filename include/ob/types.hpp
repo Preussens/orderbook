@@ -32,6 +32,16 @@ struct Price {
     constexpr auto operator<=>(const Price&) const noexcept = default;
 };
 
+// Does an incoming order at `limit` cross a resting order at `resting`?
+// A buy crosses when it is willing to pay at least the ask; a sell crosses when
+// it is willing to accept at most the bid. Isolated here so it can be unit
+// tested on its own and so the one comparison that flips between sides lives in
+// exactly one place.
+[[nodiscard]] constexpr bool crosses(Side incoming, Price limit, Price resting) noexcept {
+    return incoming == Side::Buy ? limit >= resting : limit <= resting;
+}
+
+
 // ---------------------------------------------------------------------------
 // Quantity
 // ---------------------------------------------------------------------------

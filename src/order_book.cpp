@@ -1,5 +1,7 @@
 #include "ob/order_book.hpp"
 
+#include <algorithm>  // std::min
+#include <cassert>
 #include <initializer_list>
 #include <limits>
 
@@ -27,6 +29,14 @@ namespace ob {
 // add_limit validates and stops; cancel resolves and stops. Step 3 fills in the
 // price ladder (resting, best-price tracking, invariants I2-I6); step 4 fills
 // in the matching loop and invariant I1.
+// ===========================================================================
+// ===========================================================================
+// STEP 4: the matching engine is live.
+//
+// The constructor reserves every byte the book will ever use; nothing after it
+// allocates. Slot lifetime lives in OrderPool, the price ladder and its
+// invariants live below, and add_limit now crosses an incoming order against
+// the opposing side before resting any residual. All six invariants are armed.
 // ===========================================================================
 OrderBook::OrderBook(const Config& cfg) : cfg_(cfg), pool_(cfg.max_orders) {
     const std::size_t num_levels =
@@ -170,20 +180,98 @@ Status OrderBook::add_limit(Side side, Price price, Quantity qty, OrderId& out_i
     if (price > cfg_.max_price) return Status::PriceOutOfRange;
     if (!pool_.has_free_slot()) return Status::PoolExhausted;
 
+    // The incoming order gets a slot up front, even if it fully fills and never
+    // rests: that is what mints its OrderId, which the emitted trades carry and
+    // the caller gets back. It is NOT enqueued yet — an aggressor is not in the
+    // book while it is crossing. (This is the window where a slot is in use but
+    // orders_in_book_ does not count it, which is why the two counters differ.)
     const std::uint32_t slot = pool_.alloc();
     if (slot == kNoSlot) return Status::PoolExhausted;  // unreachable; cheap insurance
 
-    Order& o = pool_[slot];
-    o.price    = price;
-    o.quantity = qty;
-    o.side     = side;
+    Order& incoming = pool_[slot];
+    incoming.price    = price;
+    incoming.quantity = qty;
+    incoming.side     = side;
 
-    // Step 4 puts the matching loop here, before the residual rests. Until then
-    // every order rests, so a crossing order produces a crossed book — which is
-    // exactly why invariant I1 stays switched off this step.
-    enqueue(slot);
+    const OrderId incoming_id = pool_.id_of(slot);
+    std::uint32_t remaining   = qty.units;
+    const Side    opp         = opposite(side);
 
-    out_id = pool_.id_of(slot);
+    // --- the crossing loop (SPEC 4.1) --------------------------------------
+    while (remaining > 0) {
+        const std::int64_t best = best_index(opp);
+        if (best < 0) break;  // opposing side empty
+
+        const Price resting_price = price_at(static_cast<std::size_t>(best));
+        if (!crosses(side, price, resting_price)) break;  // no longer crossing
+
+        PriceLevel& level = levels(opp)[static_cast<std::size_t>(best)];
+
+        // Consume this level's FIFO, head first — earliest arrival, time
+        // priority. A partial fill of the head leaves it AT the head with
+        // reduced quantity: queue position is not lost.
+        while (remaining > 0 && level.head != kNoSlot) {
+            const std::uint32_t resting_slot = level.head;
+            Order& resting = pool_[resting_slot];
+
+            // SPEC 5: a full trade buffer stops matching. The fills already
+            // emitted stand; the residual is dropped rather than rested, because
+            // resting it here would cross the book (we stopped mid-cross, not
+            // because the prices stopped crossing) and violate I1. Book stays
+            // consistent; incoming slot is released; out_id left invalid.
+            if (trades_.size() >= cfg_.trade_capacity) {
+                pool_.release(slot);
+                return Status::TradeBufferFull;
+            }
+
+            const std::uint32_t fill = std::min(remaining, resting.quantity.units);
+
+            // Emit FIRST, capturing `fill` before any decrement, so the recorded
+            // quantity cannot be the post-decrement value. Trade prints at the
+            // RESTING price: the passive side set the terms.
+            Trade t;
+            if (side == Side::Buy) {
+                t.buy_id  = incoming_id;
+                t.sell_id = pool_.id_of(resting_slot);
+            } else {
+                t.buy_id  = pool_.id_of(resting_slot);
+                t.sell_id = incoming_id;
+            }
+            t.price    = resting_price;
+            t.quantity = Quantity{fill};
+            t.sequence = ++sequence_;
+            trades_.push_back(t);
+
+            remaining            -= fill;
+            resting.quantity.units -= fill;
+            level.total_qty      -= fill;
+
+            if (resting.quantity.units == 0) {
+                // Out of the book first, then out of the pool — the same order
+                // cancel uses. unlink() subtracts the resting order's remaining
+                // quantity (now 0, already taken off above) and, if this empties
+                // the best level, advances the best index so the outer loop
+                // picks up the next level on its next turn.
+                unlink(resting_slot);
+                pool_.release(resting_slot);
+            }
+        }
+        // If the level did not empty, `remaining` hit 0 and the outer loop will
+        // exit. If it emptied, unlink() already advanced best; we re-read it.
+        // Either way the loop makes progress, so it cannot spin.
+        assert((remaining == 0 || best_index(opp) != best) &&
+               "matching loop failed to make progress");
+    }
+
+    // --- residual (SPEC 4.1) -----------------------------------------------
+    if (remaining > 0) {
+        incoming.quantity = Quantity{remaining};  // what is left rests
+        enqueue(slot);
+        out_id = incoming_id;
+    } else {
+        pool_.release(slot);  // fully filled: never rests
+        out_id = incoming_id; // ...but the caller still gets the id it was given
+    }
     return Status::Ok;
 }
 
@@ -292,11 +380,16 @@ bool OrderBook::check_invariants() const noexcept {
         if (best_index(side) != observed_best) return false;
     }
 
-    if (counted != orders_in_book_) return false;
+        if (counted != orders_in_book_) return false;
 
-    // I1 (no crossed book) lands in step 4. With no matching, a crossed book is
-    // legitimately reachable, so asserting it here would be asserting a bug.
+    // I1 — no crossed book. Both sides map to price via the same offset, so the
+    // price comparison is just the index comparison. If matching ever exits
+    // early and leaves a bid at or above the best ask, this fires.
+    if (best_bid_idx_ >= 0 && best_ask_idx_ >= 0 && best_bid_idx_ >= best_ask_idx_) {
+        return false;
+    }
 
     return sequence_ >= trades_.size();
 }
-}
+
+} // namespace ob

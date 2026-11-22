@@ -51,8 +51,8 @@ Valgrind is clean, and `SPEC.md` describes what the code actually does.
 | # | Step | Status |
 |---|---|---|
 | 1 | Spec, API, build system, failing test suite | **done** |
-| 2 | Order pool: slot allocation, generational ids, cancel | |
-| 3 | Price ladder: resting orders, best-price tracking, invariant checker | |
+| 2 | Order pool: slot allocation, generational ids, cancel | **done** |
+| 3 | Price ladder: resting orders, best-price tracking, invariant checker | **done** |
 | 4 | The matching loop: crossing, partial fills, FIFO, multi-level sweeps | |
 | 5 | Adversarial tests, Valgrind, ASan, a randomised invariant fuzzer | |
 | 6 | Order types: market, IOC, FOK (two-pass check-then-commit) | |
