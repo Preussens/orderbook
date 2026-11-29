@@ -23,7 +23,7 @@ UNAME_S  := $(shell uname -s)
 BUILD     = build
 SRCS      = src/order_book.cpp src/order_pool.cpp
 TEST_SRCS = tests/test_order_book.cpp tests/test_pool.cpp tests/test_ladder.cpp tests/test_matching.cpp \
-            tests/test_adversarial.cpp tests/test_fuzz.cpp tests/fuzz.cpp
+            tests/test_adversarial.cpp tests/test_order_types.cpp tests/test_fuzz.cpp tests/fuzz.cpp
 OBJS      = $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
 TEST_OBJS = $(patsubst %.cpp,$(BUILD)/%.o,$(TEST_SRCS))
 TEST_BIN  = $(BUILD)/run_tests

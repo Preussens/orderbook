@@ -23,11 +23,24 @@ namespace {
 
 using ob::OrderBook;
 using ob::OrderId;
+using ob::OrderRequest;
+using ob::OrderType;
 using ob::Price;
 using ob::Quantity;
 using ob::Side;
 using ob::Status;
+using ob::TimeInForce;
 using ob::Trade;
+
+OrderRequest request(const Op& op) {
+    OrderRequest req;
+    req.side     = op.side;
+    req.type     = op.type;
+    req.tif      = op.tif;
+    req.price    = Price{op.price};
+    req.quantity = Quantity{op.qty};
+    return req;
+}
 
 const char* side_name(Side s) { return s == Side::Buy ? "Buy " : "Sell"; }
 
@@ -56,14 +69,15 @@ public:
     explicit Harness(const Config& cfg)
         : cfg_(cfg),
           real_(book_config(cfg)),
-          model_(Price{cfg.min_price}, Price{cfg.max_price}, cfg.max_orders) {}
+          model_(Price{cfg.min_price}, Price{cfg.max_price}, cfg.max_orders, cfg.market_band) {}
 
     // Applies one op to both books and compares them. Returns false, with a
     // description in `why`, on the first disagreement.
     bool step(const Op& op, std::string& why, Status& real_status) {
         if (op.kind == Op::Kind::Add) {
-            OrderId id;
-            real_status = real_.add_limit(op.side, Price{op.price}, Quantity{op.qty}, id);
+            OrderId            id;
+            const OrderRequest req = request(op);
+            real_status            = real_.submit(req, id);
 
             if (real_status == Status::Ok) {
                 if (!id.valid()) {
@@ -77,9 +91,8 @@ public:
                 }
             }
 
-            const Status model_status = model_.add_limit(
-                op.side, Price{op.price}, Quantity{op.qty},
-                real_status == Status::Ok ? id : OrderId{});
+            const Status model_status =
+                model_.submit(req, real_status == Status::Ok ? id : OrderId{});
             if (real_status != model_status) {
                 why = std::string("add status: real ") + ob::to_string(real_status) +
                       ", model " + ob::to_string(model_status);
@@ -108,10 +121,12 @@ private:
         oc.min_price  = Price{c.min_price};
         oc.max_price  = Price{c.max_price};
         oc.max_orders = c.max_orders;
+        oc.market_band_ticks = c.market_band;
         // An accepted order can consume at most every resting order, and at
         // most max_orders - 1 can be resting beside it, so this buffer cannot
-        // fill within one op. TradeBufferFull is covered by unit tests; if it
-        // ever fired here the model, which has no buffer, would disagree.
+        // fill within one op — nor can a FOK need more room than that. The
+        // TradeBufferFull paths are covered by unit tests; if one ever fired
+        // here the model, which has no buffer, would disagree.
         oc.trade_capacity = c.max_orders;
         return oc;
     }
@@ -222,6 +237,23 @@ Op generate(Rng& rng, const Config& cfg, const Harness& h) {
 
     op.kind = Op::Kind::Add;
     op.side = rng.percent(50) ? Side::Buy : Side::Sell;
+    // Order types (step 6): mostly resting limit orders, as in real flow, with
+    // a steady stream of IOC, FOK and market orders — and the occasional
+    // Market GTC, which must be refused.
+    const std::uint64_t kind = rng.below(100);
+    if (kind < 70) {
+        op.type = OrderType::Limit;  op.tif = TimeInForce::GTC;
+    } else if (kind < 80) {
+        op.type = OrderType::Limit;  op.tif = TimeInForce::IOC;
+    } else if (kind < 88) {
+        op.type = OrderType::Limit;  op.tif = TimeInForce::FOK;
+    } else if (kind < 93) {
+        op.type = OrderType::Market; op.tif = TimeInForce::IOC;
+    } else if (kind < 98) {
+        op.type = OrderType::Market; op.tif = TimeInForce::FOK;
+    } else {
+        op.type = OrderType::Market; op.tif = TimeInForce::GTC;  // invalid
+    }
     op.qty  = static_cast<std::uint32_t>(rng.between(1, cfg.max_qty));
     if (rng.percent(1)) op.qty = std::numeric_limits<std::uint32_t>::max();  // saturation
     if (rng.percent(2)) op.qty = 0;                                          // rejection
@@ -302,8 +334,9 @@ std::vector<Op> shrink(const Config& cfg, std::vector<Op> ops) {
 
 void print_op(std::size_t i, const Op& op, Status status) {
     if (op.kind == Op::Kind::Add) {
-        std::printf("    [%3zu] add    %s @%-6" PRId64 " x%-10u -> %s\n", i, side_name(op.side),
-                    op.price, op.qty, ob::to_string(status));
+        std::printf("    [%3zu] add    %s %-6s %-3s @%-6" PRId64 " x%-10u -> %s\n", i,
+                    side_name(op.side), ob::to_string(op.type), ob::to_string(op.tif), op.price,
+                    op.qty, ob::to_string(status));
     } else if (op.target >= 0) {
         std::printf("    [%3zu] cancel order #%-15" PRId64 " -> %s\n", i, op.target,
                     ob::to_string(status));
@@ -325,6 +358,7 @@ Config config_for_seed(std::uint64_t seed) {
     static constexpr std::int64_t  kWidths[]     = {0, 2, 10, 100};
     static constexpr std::uint32_t kCapacities[] = {1, 2, 8, 64};
     static constexpr std::uint32_t kQtys[]       = {1, 5, 100};
+    static constexpr std::uint32_t kBands[] = {0, 1, 3, 1000};  // step 6
 
     Rng rng(seed ^ 0xC0FFEEull);  // decorrelated from the op stream
     Config c;
@@ -332,6 +366,9 @@ Config config_for_seed(std::uint64_t seed) {
     c.max_price  = 100 + kWidths[rng.below(4)];
     c.max_orders = kCapacities[rng.below(4)];
     c.max_qty    = kQtys[rng.below(3)];
+    // Drawn last, so every seed keeps the price range, pool and quantities it
+    // had before step 6 added this field.
+    c.market_band = kBands[rng.below(4)];
     return c;
 }
 
@@ -365,10 +402,11 @@ bool run_seed(std::uint64_t seed, std::uint64_t n_ops) {
 
         std::printf("\nFUZZ FAILURE  seed %" PRIu64 ", op %" PRIu64 " of %" PRIu64 "\n", seed, i,
                     n_ops);
-        std::printf("  config: price [%" PRId64 ", %" PRId64 "], max_orders %u, max_qty %u\n",
-                    cfg.min_price, cfg.max_price, cfg.max_orders, cfg.max_qty);
+        std::printf("  config: price [%" PRId64 ", %" PRId64 "], max_orders %u, max_qty %u, "
+                    "market_band %u\n",
+                    cfg.min_price, cfg.max_price, cfg.max_orders, cfg.max_qty, cfg.market_band);
         std::printf("  first disagreement: %s\n", why.c_str());
-        std::printf("  reproduce: ./build/fuzz %" PRIu64 " 1 %" PRIu64 "\n", seed, n_ops);
+        std::printf("  reproduce: ./build/fuzz %" PRIu64 " 1 %" PRIu64 "\n", seed, n_ops);   
 
         const std::vector<Op> minimal = shrink(cfg, ops);
         std::printf("\n  shrunk from %zu ops to %zu:\n", ops.size(), minimal.size());

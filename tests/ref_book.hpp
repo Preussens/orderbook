@@ -34,30 +34,70 @@ using ob::Trade;
 
 class RefBook {
 public:
-    RefBook(Price min_price, Price max_price, std::uint32_t capacity)
-        : min_(min_price), max_(max_price), capacity_(capacity) {}
+    RefBook(Price min_price, Price max_price, std::uint32_t capacity,
+            std::uint32_t market_band_ticks)
+        : min_(min_price), max_(max_price), capacity_(capacity), band_(market_band_ticks) {}
 
     // SPEC 4.1, transcribed.
-    Status add_limit(Side side, Price price, Quantity qty, OrderId id) {
-        if (qty.units == 0) return Status::ZeroQuantity;
-        if (price < min_ || price > max_) return Status::PriceOutOfRange;
+        // SPEC 4.1, transcribed: every order type and time in force. Written from
+    // the spec, not from OrderBook — it shares neither available_liquidity()
+    // nor market_limit(), and finds the FOK answer by plain summation.
+    Status submit(const ob::OrderRequest& req, OrderId id) {
+        const Side side = req.side;
+        if (req.quantity.units == 0) return Status::ZeroQuantity;
+        if (req.type == ob::OrderType::Market && req.tif == ob::TimeInForce::GTC) {
+            return Status::InvalidOrder;
+        }
+        if (req.type == ob::OrderType::Limit && (req.price < min_ || req.price > max_)) {
+            return Status::PriceOutOfRange;
+        }
         // The incoming order needs a slot of its own before it matches, so a
         // pool full of resting orders rejects even an order that would only
         // take liquidity.
         if (resting_count() >= capacity_) return Status::PoolExhausted;
 
-        std::uint64_t remaining = qty.units;
         Levels& opposing = (side == Side::Buy) ? asks_ : bids_;
 
+        // A Market order may trade up to band ticks past the best opposing
+        // price as it stands on arrival, but never outside the book's range.
+        Price limit = req.price;
+        if (req.type == ob::OrderType::Market) {
+            if (opposing.empty()) return Status::Unfillable;
+            const Price best = (side == Side::Buy) ? opposing.begin()->first
+                                                   : std::prev(opposing.end())->first;
+            const std::int64_t band = static_cast<std::int64_t>(band_);
+            if (side == Side::Buy) {
+                limit = (max_.ticks - best.ticks <= band) ? max_ : Price{best.ticks + band};
+            } else {
+                limit = (best.ticks - min_.ticks <= band) ? min_ : Price{best.ticks - band};
+            }
+        }
+        const auto crosses = [&](Price level_price) {
+            return (side == Side::Buy) ? (limit >= level_price) : (limit <= level_price);
+        };
+
+        if (req.tif == ob::TimeInForce::IOC) {
+            const bool any = !opposing.empty() &&
+                             crosses((side == Side::Buy) ? opposing.begin()->first
+                                                         : std::prev(opposing.end())->first);
+            if (!any) return Status::Unfillable;
+        }
+        if (req.tif == ob::TimeInForce::FOK) {
+            std::uint64_t available = 0;
+            for (const auto& level : opposing) {
+                if (!crosses(level.first)) continue;
+                for (const Resting& r : level.second) available += r.qty;
+            }
+            if (available < req.quantity.units) return Status::Unfillable;
+        }
+
+        std::uint64_t remaining = req.quantity.units;
         while (remaining > 0 && !opposing.empty()) {
             // Best opposing level: the lowest ask, or the highest bid.
             const auto level = (side == Side::Buy) ? opposing.begin()
                                                    : std::prev(opposing.end());
             const Price level_price = level->first;
-
-            const bool crosses = (side == Side::Buy) ? (price >= level_price)
-                                                     : (price <= level_price);
-            if (!crosses) break;
+            if (!crosses(level_price)) break;
 
             std::list<Resting>& queue = level->second;
             while (remaining > 0 && !queue.empty()) {
@@ -79,9 +119,10 @@ public:
             if (queue.empty()) opposing.erase(level);
         }
 
-        if (remaining > 0) {
+        // Only GTC rests what is left. IOC cancels it; FOK has none left.
+        if (remaining > 0 && req.tif == ob::TimeInForce::GTC) {
             Levels& own = (side == Side::Buy) ? bids_ : asks_;
-            own[price].push_back(Resting{id, remaining});
+            own[req.price].push_back(Resting{id, remaining});
         }
         return Status::Ok;
     }
@@ -158,6 +199,7 @@ private:
     Price         min_;
     Price         max_;
     std::uint32_t capacity_;
+    std::uint32_t band_;
 
     Levels bids_;
     Levels asks_;

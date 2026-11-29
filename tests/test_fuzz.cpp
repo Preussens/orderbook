@@ -28,7 +28,8 @@ void test_seed_config_is_deterministic() {
         const fuzz::Config a = fuzz::config_for_seed(seed);
         const fuzz::Config b = fuzz::config_for_seed(seed);
         CHECK(a.min_price == b.min_price && a.max_price == b.max_price &&
-              a.max_orders == b.max_orders && a.max_qty == b.max_qty);
+              a.max_orders == b.max_orders && a.max_qty == b.max_qty &&
+              a.market_band == b.market_band);
     }
 }
 

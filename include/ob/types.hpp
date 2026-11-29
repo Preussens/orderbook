@@ -108,6 +108,8 @@ enum class Status : std::uint8_t {
     PoolExhausted,
     UnknownOrder,
     TradeBufferFull,
+    InvalidOrder,  // a combination that means nothing, e.g. a Market order that would rest
+    Unfillable,    // an immediate order that cannot meet its fill condition; book unchanged
 };
 
 [[nodiscard]] constexpr const char* to_string(Status s) noexcept {
@@ -118,6 +120,8 @@ enum class Status : std::uint8_t {
         case Status::PoolExhausted:   return "PoolExhausted";
         case Status::UnknownOrder:    return "UnknownOrder";
         case Status::TradeBufferFull: return "TradeBufferFull";
+        case Status::InvalidOrder:    return "InvalidOrder";
+        case Status::Unfillable:      return "Unfillable";
     }
     return "Unknown";
 }
@@ -136,6 +140,43 @@ struct Trade {
     constexpr bool operator==(const Trade&) const noexcept = default;
 };
 
+// ---------------------------------------------------------------------------
+// Order requests (step 6)
+//
+// Two independent axes. The order TYPE says what price an order may trade at:
+// a Limit order at its limit or better, a Market order at whatever the book
+// offers, within a protective band. TIME IN FORCE says what happens to the
+// part that does not fill at once: GTC rests it, IOC cancels it, and FOK
+// refuses the whole order unless all of it can fill immediately.
+// ---------------------------------------------------------------------------
+
+enum class OrderType : std::uint8_t { Limit, Market };
+enum class TimeInForce : std::uint8_t { GTC, IOC, FOK };
+
+[[nodiscard]] constexpr const char* to_string(OrderType t) noexcept {
+    switch (t) {
+        case OrderType::Limit:  return "Limit";
+        case OrderType::Market: return "Market";
+    }
+    return "Unknown";
+}
+
+[[nodiscard]] constexpr const char* to_string(TimeInForce t) noexcept {
+    switch (t) {
+        case TimeInForce::GTC: return "GTC";
+        case TimeInForce::IOC: return "IOC";
+        case TimeInForce::FOK: return "FOK";
+    }
+    return "Unknown";
+}
+
+struct OrderRequest {
+    Side        side{Side::Buy};
+    OrderType   type{OrderType::Limit};
+    TimeInForce tif{TimeInForce::GTC};
+    Price       price{};     // the limit price; ignored for a Market order
+    Quantity    quantity{};
+};
 
 // ---------------------------------------------------------------------------
 // Layout locks (step 5e) — compile-time tests of assumptions the design leans

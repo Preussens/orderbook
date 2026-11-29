@@ -51,6 +51,7 @@ struct Config {
     std::int64_t  max_price{200};
     std::uint32_t max_orders{64};
     std::uint32_t max_qty{10};
+    std::uint32_t market_band{0};
 };
 
 // One operation, recorded in a form that survives deleting other operations: a
@@ -60,7 +61,9 @@ struct Op {
     enum class Kind : std::uint8_t { Add, Cancel };
 
     Kind          kind{Kind::Add};
-    ob::Side      side{ob::Side::Buy};  // Add
+    ob::Side        side{ob::Side::Buy};             // Add
+    ob::OrderType   type{ob::OrderType::Limit};      // Add
+    ob::TimeInForce tif{ob::TimeInForce::GTC};       // Add
     std::int64_t  price{0};             // Add
     std::uint32_t qty{0};               // Add
     std::int64_t  target{-1};           // Cancel: index into issued ids; -1 = never issued

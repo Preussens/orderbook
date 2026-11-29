@@ -160,24 +160,60 @@ void OrderBook::rescan_best(Side side) noexcept {
 // ---------------------------------------------------------------------------
 
 Status OrderBook::add_limit(Side side, Price price, Quantity qty, OrderId& out_id) {
-    out_id = OrderId{};
+    OrderRequest req;
+    req.side     = side;
+    req.price    = price;
+    req.quantity = qty;  // type and tif default to Limit / GTC
+    return submit(req, out_id);
+}
 
-    // SPEC 4.1: checked in this order, before anything is mutated.
-    if (qty.units == 0)         return Status::ZeroQuantity;
-    if (!level_index(price))    return Status::PriceOutOfRange;  // the one range check
+Status OrderBook::submit(const OrderRequest& req, OrderId& out_id) {
+    out_id = OrderId{};
+    const Side     side = req.side;
+    const Side     opp  = opposite(side);
+    const Quantity qty  = req.quantity;
+
+    // --- validation (SPEC 4.1): in this order, before anything is mutated ---
+    if (qty.units == 0) return Status::ZeroQuantity;
+    if (req.type == OrderType::Market && req.tif == TimeInForce::GTC) {
+        return Status::InvalidOrder;  // a market order never rests
+    }
+    if (req.type == OrderType::Limit && !level_index(req.price)) {
+        return Status::PriceOutOfRange;  // the one range check
+    }
     if (!pool_.has_free_slot()) return Status::PoolExhausted;
 
-    // A crossing order needs room for at least its first trade. Checked before
-    // the slot is taken, so an already-full buffer rejects the order with nothing
-    // changed — no slot used, no generation spent. (A buffer that fills part-way
-    // through a sweep is the other TradeBufferFull, handled inside the loop.)
-    const Side opp = opposite(side);
-    if (trades_.size() >= cfg_.trade_capacity) {
-        const std::int64_t top = best_index(opp);
-        if (top >= 0 && crosses(side, price, price_at(static_cast<std::size_t>(top)))) {
-            return Status::TradeBufferFull;
-        }
+    // --- how far this order may trade: up to `limit` (buy), down to it (sell)
+    // A Limit order's own price. A Market order's comes from the book at the
+    // moment it arrives, and stays put: re-anchoring the band as the sweep goes
+    // deeper would let the order creep away one band at a time.
+    const std::int64_t top   = best_index(opp);  // best opposing level, -1 if none
+    Price              limit = req.price;
+    if (req.type == OrderType::Market) {
+        if (top < 0) return Status::Unfillable;  // nothing to trade against
+        limit = market_limit(side, price_at(static_cast<std::size_t>(top)));
     }
+    const bool crosses_now =
+        top >= 0 && crosses(side, limit, price_at(static_cast<std::size_t>(top)));
+
+    // --- fill conditions, decided before a slot is taken ---------------------
+    // An immediate order that cannot meet its condition is refused here, with
+    // nothing changed: no trade, no slot, no generation spent.
+    if (req.tif == TimeInForce::IOC && !crosses_now) return Status::Unfillable;
+    if (req.tif == TimeInForce::FOK) {
+        // Pass one of two: a read-only walk of the opposing side. Pass two is
+        // the ordinary matching loop below, and it runs only if this says the
+        // whole order fits. Check-then-commit means there is never a partial
+        // fill to roll back — an undo path is where the worst bugs hide.
+        const Liquidity liq = available_liquidity(side, limit, qty.units);
+        if (liq.available < qty.units) return Status::Unfillable;
+        // All-or-nothing includes the trade buffer: a fill that would not fit
+        // is refused now, rather than stopped half way through.
+        if (trades_.size() + liq.trades > cfg_.trade_capacity) return Status::TradeBufferFull;
+    }
+    // Any crossing order needs room for at least its first trade. (A buffer
+    // that fills part-way through a sweep is the other TradeBufferFull, below.)
+    if (crosses_now && trades_.size() >= cfg_.trade_capacity) return Status::TradeBufferFull;
 
     // The incoming order gets a slot up front, even if it fully fills and never
     // rests: that is what mints its OrderId, which the emitted trades carry and
@@ -188,7 +224,7 @@ Status OrderBook::add_limit(Side side, Price price, Quantity qty, OrderId& out_i
     if (slot == kNoSlot) return Status::PoolExhausted;  // unreachable; cheap insurance
 
     Order& incoming = pool_[slot];
-    incoming.price    = price;
+    incoming.price    = limit;
     incoming.quantity = qty;
     incoming.side     = side;
 
@@ -201,7 +237,7 @@ Status OrderBook::add_limit(Side side, Price price, Quantity qty, OrderId& out_i
         if (best < 0) break;  // opposing side empty
 
         const Price resting_price = price_at(static_cast<std::size_t>(best));
-        if (!crosses(side, price, resting_price)) break;  // no longer crossing
+        if (!crosses(side, limit, resting_price)) break;  // no longer crossing
 
         PriceLevel& level = levels(opp)[static_cast<std::size_t>(best)];
 
@@ -261,16 +297,58 @@ Status OrderBook::add_limit(Side side, Price price, Quantity qty, OrderId& out_i
                "matching loop failed to make progress");
     }
 
-    // --- residual (SPEC 4.1) -----------------------------------------------
-    if (remaining > 0) {
+    // --- residual (SPEC 4.1): GTC rests it, IOC cancels it, FOK has none ----
+    assert((req.tif != TimeInForce::FOK || remaining == 0) &&
+           "FOK pass one promised a complete fill");
+    if (remaining > 0 && req.tif == TimeInForce::GTC) {
         incoming.quantity = Quantity{remaining};  // what is left rests
         enqueue(slot);
-        out_id = incoming_id;
     } else {
-        pool_.release(slot);  // fully filled: never rests
-        out_id = incoming_id; // ...but the caller still gets the id it was given
+        pool_.release(slot);  // fully filled, or immediate: never rests
     }
+    out_id = incoming_id;  // the caller gets the id the trades carry
     return Status::Ok;
+}
+
+// ---------------------------------------------------------------------------
+// Order types (step 6)
+// ---------------------------------------------------------------------------
+
+OrderBook::Liquidity OrderBook::available_liquidity(Side side, Price limit,
+                                                    std::uint32_t want) const noexcept {
+    Liquidity          out;
+    const Side         opp    = opposite(side);
+    const auto&        ladder = levels(opp);
+    const std::int64_t count  = static_cast<std::int64_t>(ladder.size());
+    const std::int64_t step   = (side == Side::Buy) ? 1 : -1;  // asks worsen upward, bids downward
+
+    for (std::int64_t i = best_index(opp); i >= 0 && i < count && out.available < want; i += step) {
+        if (!crosses(side, limit, price_at(static_cast<std::size_t>(i)))) break;
+        // Walk the orders rather than reading total_qty: the quantity alone
+        // would answer "is there enough?", but not "how many trades will it
+        // print?", and the trade buffer needs the second answer too.
+        const PriceLevel& level = ladder[static_cast<std::size_t>(i)];
+        for (std::uint32_t s = level.head; s != kNoSlot && out.available < want;
+             s = pool_[s].next) {
+            out.available += pool_[s].quantity.units;
+            ++out.trades;  // every resting order touched prints one trade
+        }
+    }
+    return out;
+}
+
+Price OrderBook::market_limit(Side side, Price best_opposing) const noexcept {
+    // best_opposing is a live level, so it lies inside [min_price, max_price]
+    // and the distance to either edge fits easily: the ladder is < 2^24 ticks.
+    const std::uint64_t band = cfg_.market_band_ticks;
+    if (side == Side::Buy) {
+        const auto room = static_cast<std::uint64_t>(cfg_.max_price.ticks - best_opposing.ticks);
+        return band >= room ? cfg_.max_price
+                            : Price{best_opposing.ticks + static_cast<std::int64_t>(band)};
+    }
+    const auto room = static_cast<std::uint64_t>(best_opposing.ticks - cfg_.min_price.ticks);
+    return band >= room ? cfg_.min_price
+                        : Price{best_opposing.ticks - static_cast<std::int64_t>(band)};
 }
 
 Status OrderBook::cancel(OrderId id) {

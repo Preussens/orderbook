@@ -12,3 +12,4 @@ void run_ladder_tests();
 void run_matching_tests();
 void run_adversarial_tests();
 void run_fuzz_tests();
+void run_order_type_tests();

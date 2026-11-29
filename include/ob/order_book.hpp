@@ -18,6 +18,9 @@ public:
         Price         max_price{0};      // inclusive
         std::uint32_t max_orders{0};     // order pool capacity
         std::size_t   trade_capacity{0}; // trades buffered before clear_trades()
+        // How far a Market order may trade from the best opposing price at
+        // its arrival, in ticks (step 6). 0 means it trades only at the touch.
+        std::uint32_t market_band_ticks{0};
     };
 
     explicit OrderBook(const Config& cfg);
@@ -30,8 +33,13 @@ public:
 
     // --- mutation -----------------------------------------------------------
 
-    // Submit a limit order. Matches against the opposing side, then rests any
-    // residual. `out_id` is set on success and left invalid on rejection.
+    // Submit an order of any type and time in force (SPEC 4.1). Matches
+    // against the opposing side, then rests, cancels or refuses the residual as
+    // the time in force says. `out_id` is set on Ok and left invalid otherwise.
+    [[nodiscard]] Status submit(const OrderRequest& req, OrderId& out_id);
+
+    // A Limit / GTC order: shorthand for submit(), kept so every caller written
+    // before step 6 compiles and behaves exactly as it did.
     [[nodiscard]] Status add_limit(Side side, Price price, Quantity qty, OrderId& out_id);
 
     // Cancel a resting order. Returns UnknownOrder for stale, already-filled,
@@ -94,6 +102,23 @@ private:
 
     // Walk outward from the current best index to the next occupied level.
     void rescan_best(Side side) noexcept;
+
+    // --- order types (step 6) -----------------------------------------------
+
+    // What an order limited at `limit` could take from the opposing side right
+    // now, stopping as soon as `want` is reached: how much, and how many trades
+    // taking it would print. FOK's first pass. It is const, so the compiler —
+    // not discipline — guarantees the feasibility check cannot change the book.
+    struct Liquidity {
+        std::uint64_t available{0};
+        std::size_t   trades{0};
+    };
+    [[nodiscard]] Liquidity available_liquidity(Side side, Price limit,
+                                                std::uint32_t want) const noexcept;
+
+    // The furthest price a Market order may trade at: market_band_ticks from
+    // the best opposing price at its arrival, clamped to the book's range.
+    [[nodiscard]] Price market_limit(Side side, Price best_opposing) const noexcept;
 
     Config cfg_{};
 

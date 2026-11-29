@@ -271,6 +271,7 @@ int main() {
     run_ladder_tests();
     run_matching_tests();
     run_adversarial_tests();
+    run_order_type_tests();
     run_fuzz_tests();
     test_rejects_zero_quantity();
     test_rejects_price_out_of_range();
