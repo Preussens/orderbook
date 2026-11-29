@@ -9,6 +9,7 @@
 // is built in this step: it is the only thing that can see a corrupted queue.
 
 #include "ob/order_book.hpp"
+#include "suites.hpp"
 #include "test_framework.hpp"
 
 #include <cstdint>

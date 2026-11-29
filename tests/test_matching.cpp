@@ -7,6 +7,7 @@
 // guarantee. check_invariants() is the oracle after every mutation.
 
 #include "ob/order_book.hpp"
+#include "suites.hpp"
 #include "test_framework.hpp"
 
 #include <cstdint>

@@ -5,6 +5,7 @@
 // tested like one.
 
 #include "ob/order_pool.hpp"
+#include "suites.hpp"
 #include "test_framework.hpp"
 
 #include <algorithm>

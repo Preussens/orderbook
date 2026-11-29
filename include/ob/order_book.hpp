@@ -56,6 +56,10 @@ public:
     [[nodiscard]] bool check_invariants() const noexcept;
 
 private:
+    // The widest tick range the flat ladder will allocate: 2^24 ticks is
+    // 2 sides x 16 bytes x 16.7M levels = 512 MiB. Wider than that and a flat
+    // array is the wrong structure (SPEC 7), so the book refuses the range.
+    static constexpr std::uint64_t kMaxLadderWidth = std::uint64_t{1} << 24;
     // One entry per tick in [min_price, max_price], per side. Empty levels cost
     // memory but nothing else; that is the trade-off the flat ladder makes.
     struct PriceLevel {
@@ -63,6 +67,9 @@ private:
         std::uint32_t tail{kNoSlot};   // newest resting order
         std::uint64_t total_qty{0};    // cached sum; invariant I4
     };
+
+    // 4 + 4 + 8: four levels per 64-byte cache line, no padding (step 5e).
+    static_assert(sizeof(PriceLevel) == 16, "PriceLevel changed size; re-check the layout");
 
     // --- price ladder (step 3) ----------------------------------------------
 

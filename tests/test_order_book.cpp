@@ -1,17 +1,12 @@
-// Tests are written against SPEC.md, not against the implementation. They are
-// expected to fail until steps 2-4 land. Each test names the spec section it
-// encodes so a failure points at a requirement, not just a line of code.
+// Tests are written against SPEC.md, not against the implementation. Each test
+// names the spec section it encodes, so a failure points at a requirement, not
+// just a line of code. main() also runs every other suite (see suites.hpp).
 
 #include "ob/order_book.hpp"
+#include "suites.hpp"
 #include "test_framework.hpp"
 
 using namespace ob;
-// Defined in tests/test_pool.cpp (step 2).
-void run_pool_tests();
-// Defined in tests/test_ladder.cpp (step 3).
-void run_ladder_tests();
-// Defined in tests/test_matching.cpp (step 4).
-void run_matching_tests();
 
 namespace {
 
@@ -275,6 +270,8 @@ int main() {
     run_pool_tests();
     run_ladder_tests();
     run_matching_tests();
+    run_adversarial_tests();
+    run_fuzz_tests();
     test_rejects_zero_quantity();
     test_rejects_price_out_of_range();
     test_resting_order_sets_top_of_book();

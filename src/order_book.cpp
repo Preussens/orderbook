@@ -6,30 +6,6 @@
 #include <limits>
 
 namespace ob {
-
-// ===========================================================================
-// STEP 1: scaffolding only.
-//
-// The constructor is real — it reserves every byte the book will ever use, so
-// that no later operation allocates. Everything below it is a stub returning
-// Status::NotImplemented. The test suite is therefore expected to FAIL right
-// now, and that is the point: the tests encode the spec before the code does.
-//
-// Step 2 fills in the order pool (alloc/release slots + generational ids).
-// Step 3 fills in the price ladder (resting, best-price tracking).
-// Step 4 fills in the matching loop.
-// ===========================================================================
-// ===========================================================================
-// STEP 2: the order pool is live.
-//
-// The constructor reserves every byte the book will ever use; nothing after it
-// allocates. Slot lifetime and stale-id detection now live in OrderPool
-// (include/ob/order_pool.hpp), so this file owns only book-level concerns.
-//
-// add_limit validates and stops; cancel resolves and stops. Step 3 fills in the
-// price ladder (resting, best-price tracking, invariants I2-I6); step 4 fills
-// in the matching loop and invariant I1.
-// ===========================================================================
 // ===========================================================================
 // STEP 4: the matching engine is live.
 //
@@ -39,10 +15,16 @@ namespace ob {
 // the opposing side before resting any residual. All six invariants are armed.
 // ===========================================================================
 OrderBook::OrderBook(const Config& cfg) : cfg_(cfg), pool_(cfg.max_orders) {
-    const std::size_t num_levels =
-        cfg.max_price.ticks >= cfg.min_price.ticks
-            ? static_cast<std::size_t>(cfg.max_price.ticks - cfg.min_price.ticks) + 1u
-            : 0u;
+    // The ladder width, in unsigned arithmetic: for extreme ranges the signed
+    // difference max - min overflows, which is undefined behaviour. A range that
+    // is inverted, or too wide to hold as a flat ladder, gets zero levels, and
+    // then rejects every price — level_index() checks the ladder, not the config.
+    std::size_t num_levels = 0;
+    if (cfg.max_price >= cfg.min_price) {
+        const std::uint64_t width = static_cast<std::uint64_t>(cfg.max_price.ticks) -
+                                    static_cast<std::uint64_t>(cfg.min_price.ticks);
+        if (width < kMaxLadderWidth) num_levels = static_cast<std::size_t>(width) + 1u;
+    }
 
     bid_levels_.assign(num_levels, PriceLevel{});
     ask_levels_.assign(num_levels, PriceLevel{});
@@ -55,8 +37,14 @@ OrderBook::OrderBook(const Config& cfg) : cfg_(cfg), pool_(cfg.max_orders) {
 // ---------------------------------------------------------------------------
 
 std::optional<std::size_t> OrderBook::level_index(Price price) const noexcept {
-    if (price < cfg_.min_price || price > cfg_.max_price) return std::nullopt;
-    return static_cast<std::size_t>(price.ticks - cfg_.min_price.ticks);
+    if (price < cfg_.min_price) return std::nullopt;
+    // Unsigned, so this cannot overflow however far apart the two prices are.
+    const std::uint64_t offset = static_cast<std::uint64_t>(price.ticks) -
+                                 static_cast<std::uint64_t>(cfg_.min_price.ticks);
+    // Checked against the ladder actually allocated, not against max_price: if
+    // the constructor refused the range, nothing can index past the end.
+    if (offset >= bid_levels_.size()) return std::nullopt;
+    return static_cast<std::size_t>(offset);
 }
 
 Price OrderBook::price_at(std::size_t index) const noexcept {
@@ -176,9 +164,20 @@ Status OrderBook::add_limit(Side side, Price price, Quantity qty, OrderId& out_i
 
     // SPEC 4.1: checked in this order, before anything is mutated.
     if (qty.units == 0)         return Status::ZeroQuantity;
-    if (price < cfg_.min_price) return Status::PriceOutOfRange;
-    if (price > cfg_.max_price) return Status::PriceOutOfRange;
+    if (!level_index(price))    return Status::PriceOutOfRange;  // the one range check
     if (!pool_.has_free_slot()) return Status::PoolExhausted;
+
+    // A crossing order needs room for at least its first trade. Checked before
+    // the slot is taken, so an already-full buffer rejects the order with nothing
+    // changed — no slot used, no generation spent. (A buffer that fills part-way
+    // through a sweep is the other TradeBufferFull, handled inside the loop.)
+    const Side opp = opposite(side);
+    if (trades_.size() >= cfg_.trade_capacity) {
+        const std::int64_t top = best_index(opp);
+        if (top >= 0 && crosses(side, price, price_at(static_cast<std::size_t>(top)))) {
+            return Status::TradeBufferFull;
+        }
+    }
 
     // The incoming order gets a slot up front, even if it fully fills and never
     // rests: that is what mints its OrderId, which the emitted trades carry and
@@ -195,7 +194,6 @@ Status OrderBook::add_limit(Side side, Price price, Quantity qty, OrderId& out_i
 
     const OrderId incoming_id = pool_.id_of(slot);
     std::uint32_t remaining   = qty.units;
-    const Side    opp         = opposite(side);
 
     // --- the crossing loop (SPEC 4.1) --------------------------------------
     while (remaining > 0) {

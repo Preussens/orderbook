@@ -1,5 +1,6 @@
 #pragma once
 
+#include <type_traits>
 #include <compare>
 #include <cstdint>
 #include <limits>
@@ -107,7 +108,6 @@ enum class Status : std::uint8_t {
     PoolExhausted,
     UnknownOrder,
     TradeBufferFull,
-    NotImplemented,  // scaffolding only — removed once step 2 lands
 };
 
 [[nodiscard]] constexpr const char* to_string(Status s) noexcept {
@@ -118,7 +118,6 @@ enum class Status : std::uint8_t {
         case Status::PoolExhausted:   return "PoolExhausted";
         case Status::UnknownOrder:    return "UnknownOrder";
         case Status::TradeBufferFull: return "TradeBufferFull";
-        case Status::NotImplemented:  return "NotImplemented";
     }
     return "Unknown";
 }
@@ -136,5 +135,22 @@ struct Trade {
 
     constexpr bool operator==(const Trade&) const noexcept = default;
 };
+
+
+// ---------------------------------------------------------------------------
+// Layout locks (step 5e) — compile-time tests of assumptions the design leans
+// on. Ids and prices are 8 bytes and trivially copyable: cheap to pass, store,
+// log and put on the wire. A Trade is 40 bytes: 8 + 8 + 8 + 4, then 4 bytes of
+// padding so `sequence` lands 8-aligned. (Reordering the members cannot win
+// those 4 bytes back: 36 rounds up to 40 at 8-byte alignment.) If an edit
+// changes any of these, the build fails and the change becomes a decision.
+// ---------------------------------------------------------------------------
+
+static_assert(sizeof(Price) == 8);
+static_assert(sizeof(Quantity) == 4);
+static_assert(sizeof(OrderId) == 8);
+static_assert(sizeof(Trade) == 40);
+static_assert(std::is_trivially_copyable_v<OrderId>);
+static_assert(std::is_trivially_copyable_v<Trade>);
 
 }  // namespace ob
