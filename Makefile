@@ -123,4 +123,4 @@ release:
 	$(MAKE) BUILD=build-release DEBUG="$(RELEASE)" all
 
 clean:
-	rm -rf $(BUILD) build-alt
+	rm -rf $(BUILD) build-alt build-release
