@@ -1,16 +1,16 @@
 # orderbook
 
-A price-time-priority limit order book and matching engine in C++20. It does
-no heap allocation after construction, cancels in O(1), and every run of its
-fuzzer checks a million randomised operations against an independent
-reference model.
+A price-time-priority limit order book and matching engine in C++20, with
+limit and market orders and GTC, IOC and FOK time in force. It does no heap
+allocation after construction, cancels in O(1), and every run of its fuzzer
+checks a million randomised operations against an independent reference model.
 
 Design constraints, in priority order: **correct**, then **allocation-free on
 the hot path**, then **fast**.
 
 | | |
 |---|---|
-| **Verification** | 6,468 assertions across 64 tests; 1,000,000 fuzzed operations per run, each diffed against a reference model |
+| **Verification** | 6,621 assertions across 82 tests; 1,000,000 fuzzed operations per run, each diffed against a reference model |
 | **Tooling** | Warning-free under `-Werror` with GCC and Clang; ASan + UBSan clean; Valgrind 0 errors, 0 leaks |
 | **Hot path** | No heap allocation after the constructor, no exceptions; every error is a `[[nodiscard]] Status` |
 | **Dependencies** | None. `git clone && make test` is the whole setup |
@@ -78,6 +78,67 @@ best ask 10001, 30 left there
 cancel b: Ok
 cancel b again: UnknownOrder
 ```
+
+### Order types
+
+`add_limit` is shorthand. The general entry point is `submit`, which takes an
+order type (`Limit` or `Market`) and a time in force (`GTC`, `IOC` or `FOK`):
+
+```cpp
+#include <cstdint>
+#include <cstdio>
+
+#include "ob/order_book.hpp"
+
+int main() {
+    using namespace ob;
+
+    OrderBook::Config cfg;
+    cfg.min_price         = Price{9'900};
+    cfg.max_price         = Price{10'100};
+    cfg.max_orders        = 1'024;
+    cfg.trade_capacity    = 1'024;
+    cfg.market_band_ticks = 1;  // a market order may trade 1 tick through the touch
+    OrderBook book{cfg};
+
+    OrderId id;
+    for (std::int64_t p = 10'000; p <= 10'004; ++p) {  // 10 offered at each tick
+        if (book.add_limit(Side::Sell, Price{p}, Quantity{10}, id) != Status::Ok) return 1;
+    }
+
+    const auto buy = [](OrderType type, TimeInForce tif, std::int64_t price, std::uint32_t qty) {
+        return OrderRequest{.side = Side::Buy, .type = type, .tif = tif,
+                            .price = Price{price}, .quantity = Quantity{qty}};
+    };
+
+    // FOK: only 20 are offered at or below 10'001, so it is refused untouched.
+    Status s = book.submit(buy(OrderType::Limit, TimeInForce::FOK, 10'001, 25), id);
+    std::printf("FOK    25 @ 10001 -> %s, %zu trades\n", to_string(s), book.trades().size());
+
+    // IOC: takes the 20 within its limit and cancels the other 5.
+    s = book.submit(buy(OrderType::Limit, TimeInForce::IOC, 10'001, 25), id);
+    std::printf("IOC    25 @ 10001 -> %s, %zu trades\n", to_string(s), book.trades().size());
+    book.clear_trades();
+
+    // Market: the best ask is now 10'002, so a band of 1 reaches 10'003 and no
+    // further, however much is asked for. The rest is cancelled.
+    s = book.submit(buy(OrderType::Market, TimeInForce::IOC, 0, 100), id);
+    std::printf("Market 100        -> %s, %zu trades, best ask now %lld\n", to_string(s),
+                book.trades().size(), static_cast<long long>(book.best_ask()->ticks));
+    return 0;
+}
+```
+
+```
+FOK    25 @ 10001 -> Unfillable, 0 trades
+IOC    25 @ 10001 -> Ok, 2 trades
+Market 100        -> Ok, 2 trades, best ask now 10004
+```
+
+An immediate order that cannot meet its fill condition — an IOC that crosses
+nothing, a FOK that cannot fill in full — is refused with `Unfillable` before it
+touches the book. A market order never rests, so `Market` with `GTC` is
+`InvalidOrder`.
 
 Prices and quantities are strong types. `Price` and `Quantity` have explicit
 constructors, so a call with a price and a quantity in swapped positions is a
@@ -152,6 +213,23 @@ emitted, so there is never a half-executed order to roll back. *Cost:* a pool
 whose every slot holds a resting order rejects even an order that would only
 remove liquidity.
 
+**FOK is check-then-commit.** A read-only first pass walks the opposing side
+and adds up what the order could take within its limit, counting the trades
+that would print; only if the whole quantity fits, in the book and in the trade
+buffer, does the ordinary matching loop run. The alternative — execute, then
+roll back on a shortfall — needs an undo path through partially mutated state,
+and undo paths are rarely exercised and corrupt the book for good when they are
+wrong. The first pass is a `const` member function, so the compiler refuses any
+write to the book inside it. *Cost:* a FOK walks the levels it will consume
+twice.
+
+**The market band is anchored at arrival.** A market order trades no further
+than `market_band_ticks` from the best opposing price as it stood when the
+order arrived, so a thin book cannot drag it to an absurd price. Re-measuring
+the band at each level would let it creep away one band at a time. *Cost:* a
+market order can be left partly unfilled while liquidity sits just outside the
+band; that is the point of a band.
+
 **Errors are values, not exceptions.** Every fallible call returns a
 `[[nodiscard]] Status`, so under `-Werror` ignoring an error is a compile error.
 Each trade is priced at the resting order's price: the passive side set the
@@ -172,11 +250,13 @@ scans, keeps no cached state, and shares no code with the real book, because a
 model that reused the code it checks could only ever agree with it. The fuzzer
 runs both books on the same random operations, mostly cancels, as in real
 order flow: about 60% cancels, 30% passive adds, 10% aggressive adds, plus
-malformed and stale requests. After every single operation it compares the
-status, the trades, the top of book, every price level, the resting count, and
-`check_invariants()`. Each seed also picks its own configuration: from a
-single-tick book where everything collides, through pools of 1 to 64 orders,
-to quantities up to `UINT32_MAX`.
+malformed and stale requests. The adds span every order type: mostly GTC limit
+orders, with IOC, FOK and market orders throughout. After every single
+operation it compares the status, the trades, the top of book, every price
+level, the resting count, and `check_invariants()`. Each seed also picks its
+own configuration: from a single-tick book where everything collides, through
+pools of 1 to 64 orders, to quantities up to `UINT32_MAX` and market bands
+from 0 to 1,000 ticks.
 
 - **Failures shrink.** A disagreement is cut back to the shortest sequence of
   operations that still reproduces it, and printed together with its seed.
@@ -189,7 +269,10 @@ to quantities up to `UINT32_MAX`.
   fuzzer catches it at operation 10 of seed 1 and shrinks it to a
   two-operation reproduction. That reproduction is now a permanent regression
   test. A planted off-by-one in the ask-side rescan is caught and shrunk from
-  59 operations to 3.
+  59 operations to 3. A FOK whose feasibility pass ignores its own limit price
+  — so it promises fills the matching loop will not make — is caught three
+  ways: by an assertion that the two passes agree, by three unit tests, and by
+  the fuzzer, which shrinks it to two orders.
 
 **Adversarial unit tests.** These cover `UINT32_MAX` quantities and
 saturation, a pool of one, a single slot churned a thousand times (each id
@@ -215,6 +298,7 @@ price ranges that overflow `int64`, and a full trade buffer.
 |---|---|
 | `add_limit` that does not cross | O(1) |
 | `add_limit` that crosses | O(*f* + *g*): *f* resting orders filled, *g* ticks walked as levels empty |
+| `submit` with FOK | O(*f* + *g*) twice: the feasibility pass, then the fill |
 | `cancel` | O(1); O(*g*) when it empties the best level and the rescan walks to the next occupied tick |
 | `best_bid`, `best_ask`, `quantity_at` | O(1) |
 | `check_invariants` (test only) | O(ticks + orders) |
@@ -225,16 +309,17 @@ for the trade buffer. The example above uses about 78 KiB.
 
 ## Scope and limitations
 
-This is version 1.0 of a deliberately narrow engine.
+This is version 1.1 of a deliberately narrow engine.
 
 - One instrument, one thread.
-- Limit orders only. Market, IOC and FOK orders are step 6.
-- No order modification and no self-trade prevention.
+- Limit and market orders; GTC, IOC and FOK. No order modification, stop or
+  iceberg orders, and no self-trade prevention.
 - Pool and trade-buffer capacities are fixed at construction. The caller must
   drain the trade buffer with `clear_trades()`. A crossing order that finds the
   buffer full is rejected with `TradeBufferFull`. If the buffer fills
-  part-way through a sweep, matching stops there and the unfilled remainder is
-  discarded rather than rested.
+  part-way through a GTC or IOC sweep, matching stops there and the unfilled
+  remainder is discarded rather than rested. A FOK never stops part-way: its
+  fit in the buffer is decided before it executes.
 - The price range must be at most 2^24 ticks wide. A book constructed with a
   wider or inverted range rejects every price.
 
@@ -262,7 +347,7 @@ To reproduce a fuzz failure, run the command it prints, which has the form
 SPEC.md                      the contract: behaviour, invariants, trade-offs
 docs/GUIDE.md                textbook companion: domain, architecture, C++ curriculum
 docs/PLAYBOOK.md             operating procedure: the per-step loop and schedule
-include/ob/types.hpp         Price, Quantity, Side, OrderId, Status, Trade, crosses()
+include/ob/types.hpp         Price, Quantity, Side, OrderId, Status, Trade, OrderRequest, crosses()
 include/ob/order_pool.hpp    Order and OrderPool: slot allocation, generational ids
 include/ob/order_book.hpp    the public API and the internal data layout
 src/order_pool.cpp           the pool
@@ -274,6 +359,7 @@ tests/test_pool.cpp          step 2: allocation, ABA, pool accounting
 tests/test_ladder.cpp        step 3: resting, unlinking, rescans, boundaries
 tests/test_matching.cpp      step 4: crossing, sweeps, FIFO, the trade buffer
 tests/test_adversarial.cpp   step 5: extreme inputs and fuzzer-found regressions
+tests/test_order_types.cpp   step 6: IOC, FOK, market orders and the band
 tests/ref_book.hpp           the reference model the fuzzer checks against
 tests/fuzz.hpp, fuzz.cpp     the differential fuzzer: harness, generator, shrinker
 tests/test_fuzz.cpp          a short fuzz run inside make test
@@ -292,7 +378,7 @@ sanitizer is clean, and `SPEC.md` describes what the code actually does.
 | 3 | Price ladder: resting orders, best-price tracking, invariant checker | **done** |
 | 4 | The matching loop: crossing, partial fills, FIFO, multi-level sweeps | **done** |
 | 5 | Adversarial tests, sanitizers, a model-based differential fuzzer | **done** |
-| 6 | Order types: market, IOC, FOK (two-pass check-then-commit) | |
+| 6 | Order types: market, IOC, FOK (two-pass check-then-commit) | **done** |
 | 7 | Depth API (L1/L2) and a book-state checksum | |
 | 8 | Pre-trade risk: position limits, rate limiter, kill switch | |
 | 9 | Deterministic replay harness: record, replay, diff | |
