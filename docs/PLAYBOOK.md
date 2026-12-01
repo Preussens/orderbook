@@ -464,6 +464,10 @@ std::uint64_t checksum() const noexcept;                            // FNV-1a ov
 `depth` writes into a caller-supplied buffer — no allocation, and the caller
 controls how many levels they want. Walk from the best index outward.
 
+**Note:** `PriceLevel` does not store an order count today, and its size is
+locked at 16 bytes by a `static_assert`. Decide in `SPEC.md` whether to add a
+counter (and update the assert) or count by walking the queue.
+
 `checksum` hashes every occupied level's price, aggregate quantity, and order
 count, in a deterministic order. Two books with the same checksum are (with
 overwhelming probability) the same book. This is the tool that makes steps 6
@@ -474,6 +478,10 @@ is small.
 empty side; checksum stability (same operations, different order of unrelated
 operations, same result); checksum sensitivity (one unit of quantity different
 → different hash).
+
+A level-only checksum cannot see FIFO order within a level. For the
+queue-aware backtester, also add a per-order (L3) checksum — see `ROADMAP.md`
+Phase 0.
 
 ---
 
@@ -545,14 +553,22 @@ is wrong and nothing downstream will work.
 **10c — Decoding.** Packed structs for the message types you care about, in
 this priority order: `A` (add), `F` (add with MPID), `E` (execute), `C`
 (execute with price), `X` (cancel), `D` (delete), `U` (replace). Extract fields
-with `memcpy` into properly typed locals, then byte-swap — **never**
+with `memcpy` into properly typed locals, then byte-swap. Also decode `R`
+(stock directory: symbol → locate code, reassigned every day), `H` (trading
+action: halts), `P` (trades against non-displayed orders) and `Q` (cross
+trades); they do not change the visible book but the backtester needs them.
+Whatever the type, **never**
 `reinterpret_cast` a struct pointer into the buffer and dereference members.
 That is a strict-aliasing and alignment violation, and it is the single most
 common bug in homemade parsers.
 
 **10d — Book reconstruction.** Maintain a side table mapping ITCH order
-reference numbers to your `OrderId`s. Detect sequence gaps and report them
-rather than silently continuing. Then validate: reconstruct one symbol for one
+reference numbers to your `OrderId`s. A binary ITCH file carries no sequence
+numbers (those live in MoldUDP64 packet headers), so instead check that
+timestamps are monotonic and that no `E`/`C`/`X`/`D`/`U` refers to an unknown
+reference after the opening; report violations rather than silently
+continuing. ITCH is post-match: do not feed adds or executions through the
+matching loop (`ROADMAP.md` Phase 2 lists the engine changes). Then validate: reconstruct one symbol for one
 trading day and compare your closing book against published data.
 
 **The trap that costs a whole evening:** ITCH prices are 4-byte integers scaled
@@ -591,6 +607,11 @@ Run `perf stat -e cache-misses,branch-misses,instructions,cycles` and read the
 output. Put the numbers, the machine specification, and the message mix in the
 README. Numbers without the conditions that produced them are not results.
 
+**Re-scoped:** in the backtesting direction (`ROADMAP.md` §5) this step
+measures replay throughput — events per second and time to replay a full
+trading day — rather than per-order tail latency. The methodology above
+(warm-up, no allocation during measurement, conditions stated) still applies.
+
 ---
 
 ## 3. Scheduling and milestones
@@ -606,6 +627,11 @@ README. Numbers without the conditions that produced them are not results.
 
 At **6 hours a week** — two three-hour sessions — that is M2 in about four
 weeks and M4 in about twelve. At 12 hours a week, halve it.
+
+**Superseded after M2.** M1 and M2 are shipped (`v1.0`; step 6 is `v1.1`).
+M3 and M4 are replaced by the phases in `ROADMAP.md`, whose milestones are
+"first synthetic backtest" (end of Phase 1) and "naive-vs-queue-aware result
+on real data" (end of Phase 4). The table is kept for the original plan.
 
 **M2 is the real target.** Steps 1–5 make a complete project you can put on a
 CV and defend in an interview. Everything after is upside, and treating it as
