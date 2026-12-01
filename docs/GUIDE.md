@@ -942,7 +942,7 @@ alignas(64) std::atomic<std::size_t> tail_;
 This is the single most common performance bug in hand-written lock-free
 queues, and being able to name it and its fix is a reliable interview signal.
 
-#### C.3 `pybind11` and the FFI boundary (step 5 of the original tier plan)
+#### C.3 `pybind11` and the FFI boundary (`ROADMAP.md` Phase 3)
 
 If you expose the book to Python for backtesting, the concepts to understand
 are the GIL (release it around long C++ work), object lifetime across the
@@ -1289,7 +1289,8 @@ avoid false sharing."
 `perf`; interpreting cache-miss and branch-miss counters.
 **Claim:** "Here is the latency distribution — p50, p99, p99.9 — under a
 cancel-heavy message mix, and here is the `perf` output showing where the time
-goes."
+goes." In the backtesting direction (`ROADMAP.md` §5) the claim becomes replay
+throughput: events per second and time to replay a full trading day.
 
 ---
 

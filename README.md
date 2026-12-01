@@ -19,6 +19,9 @@ Performance has not been measured yet. The benchmark harness is step 12 of the
 [roadmap](#roadmap), and until it exists this README makes no latency or
 throughput claims.
 
+Where the project is heading — a market replay and queue-aware backtesting
+workbench — is in [`ROADMAP.md`](ROADMAP.md).
+
 ## Quick start
 
 ```sh
@@ -345,6 +348,7 @@ To reproduce a fuzz failure, run the command it prints, which has the form
 
 ```
 SPEC.md                      the contract: behaviour, invariants, trade-offs
+ROADMAP.md                   direction: from engine to queue-aware backtesting workbench
 docs/GUIDE.md                textbook companion: domain, architecture, C++ curriculum
 docs/PLAYBOOK.md             operating procedure: the per-step loop and schedule
 include/ob/types.hpp         Price, Quantity, Side, OrderId, Status, Trade, OrderRequest, crosses()
@@ -379,12 +383,15 @@ sanitizer is clean, and `SPEC.md` describes what the code actually does.
 | 4 | The matching loop: crossing, partial fills, FIFO, multi-level sweeps | **done** |
 | 5 | Adversarial tests, sanitizers, a model-based differential fuzzer | **done** |
 | 6 | Order types: market, IOC, FOK (two-pass check-then-commit) | **done** |
-| 7 | Depth API (L1/L2) and a book-state checksum | |
-| 8 | Pre-trade risk: position limits, rate limiter, kill switch | |
+| 7 | Depth API (L1/L2) and a book-state checksum | **next** |
+| 8 | Pre-trade risk: position and inventory limits, kill switch, in the backtest simulator | |
 | 9 | Deterministic replay harness: record, replay, diff | |
 | 10 | NASDAQ ITCH 5.0 parser feeding the book | |
-| 11 | SPSC ring buffer: parser thread produces, book thread consumes | |
-| 12 | Benchmark harness: latency histogram, p50/p99/p99.9 | |
+| 11 | SPSC ring buffer: parser thread produces, book thread consumes (optional) | |
+| 12 | Benchmark harness: replay throughput (events/s, time to replay a full day) | |
+
+Steps 8–12 are re-scoped to serve the backtesting workbench; see
+[`ROADMAP.md`](ROADMAP.md) §5 for how and why.
 
 ## Method
 
@@ -401,6 +408,7 @@ Every step follows the same five moves, in order:
 
 ## Further reading
 
+[`ROADMAP.md`](ROADMAP.md) is where the project is going.
 [`docs/PLAYBOOK.md`](docs/PLAYBOOK.md) is the operating procedure.
 [`docs/GUIDE.md`](docs/GUIDE.md) is the companion: Parts I and II cover the
 domain and the architecture, Part III the C++ each step needs, and Part VII is
